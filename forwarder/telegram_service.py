@@ -93,6 +93,9 @@ class SendResult:
     # bigger delay doesn't fix a flaky DC, it only adds artificial delay on
     # top of Telethon's own built-in retries.
     server_side: bool = False
+    #: For status "flood_wait": how long Telegram says this account must
+    #: wait before sending anything again.
+    wait_seconds: int | None = None
 
 
 @dataclass
@@ -484,11 +487,15 @@ class TelegramService:
         except FloodWaitError as exc:
             wait = int(exc.seconds) + 1
             if wait > max_slowmode_wait:
+                # A FloodWait on sending is account-wide: every other group
+                # would get the same answer until it runs out. The job runner
+                # pauses the whole broadcast instead of failing each group.
                 return SendResult(
                     target_id,
                     name,
-                    "error",
-                    f"FloodWait {wait}s too long — stopped for this group",
+                    "flood_wait",
+                    f"Telegram rate-limited this account for {wait}s",
+                    wait_seconds=wait,
                 )
             await asyncio.sleep(wait)
             try:

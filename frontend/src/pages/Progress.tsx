@@ -6,7 +6,7 @@ import { Alert, Avatar, Button, Card, CardHead, Empty, PageHead, Pill, ResultPil
 import { useProfiles } from "../profile/ProfileContext";
 import { api } from "../api/client";
 import type { Job, JobResult } from "../api/types";
-import { jobCounts, useEta, useElapsed, useLiveJob, type LiveEta } from "../lib/jobs";
+import { jobCounts, useEta, useElapsed, useLiveJob, useNow, type LiveEta } from "../lib/jobs";
 import { durationParts, fmtClock, fmtDuration, fmtFinish, parseServerTime } from "../lib/time";
 
 const COUNTERS: { key: string; label: string; color: string }[] = [
@@ -108,6 +108,8 @@ function EtaCard({ job, eta, elapsed }: { job: Job; eta: LiveEta | null; elapsed
     );
   }
 
+  if (job.status === "paused") return <PausedCard job={job} left={left} />;
+
   const finishedAt = parseServerTime(job.updated_at);
   const pace = job.elapsed_seconds != null && done > 0 ? job.elapsed_seconds / done : null;
   const heading =
@@ -138,6 +140,44 @@ function EtaCard({ job, eta, elapsed }: { job: Job; eta: LiveEta | null; elapsed
           <b>
             {done} / {total || "?"}
           </b>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+/** Telegram rate-limited the whole account: the broadcast waits it out and
+ * carries on by itself instead of failing every remaining group. */
+function PausedCard({ job, left }: { job: Job; left: number }) {
+  const now = useNow(30_000);
+  const resumeAt = parseServerTime(job.resume_at ?? null);
+  const wait = resumeAt ? Math.max((resumeAt.getTime() - now) / 1000, 0) : null;
+  return (
+    <Card>
+      <div className="spread" style={{ marginBottom: 14 }}>
+        <span className="eyebrow">Resumes in</span>
+        <Pill tone="warn" dot>
+          Limited by Telegram
+        </Pill>
+      </div>
+      {wait != null ? <BigDuration seconds={wait} /> : <div className="eta-time">—</div>}
+      <div className="eta-note">
+        Telegram has told this account to stop sending for a while, so every group would fail until then. The broadcast is paused
+        with {left} group{left === 1 ? "" : "s"} still to go and picks itself up automatically, at a slower {job.delay_seconds}s delay.
+        Sending with a very short delay is what triggers these limits.
+      </div>
+      <div className="eta-cells">
+        <div className="eta-cell">
+          <span className="eyebrow">Resumes at</span>
+          <b>{resumeAt ? fmtFinish(resumeAt) : "—"}</b>
+        </div>
+        <div className="eta-cell">
+          <span className="eyebrow">Still to go</span>
+          <b>{left}</b>
+        </div>
+        <div className="eta-cell">
+          <span className="eyebrow">New delay</span>
+          <b>{job.delay_seconds}s</b>
         </div>
       </div>
     </Card>
@@ -183,6 +223,7 @@ export function Progress() {
     if (!profileId) return;
     await api.post(`/profiles/${profileId}/broadcast/cancel`);
     qc.invalidateQueries({ queryKey: ["active-job", profileId] });
+    qc.invalidateQueries({ queryKey: ["latest-job", profileId] });
   }
 
   async function resume() {
@@ -238,7 +279,7 @@ export function Progress() {
         }
         actions={
           <>
-            {running && (
+            {(running || job.status === "paused") && (
               <Button variant="danger" icon="stop" onClick={cancel}>
                 Cancel
               </Button>
@@ -248,7 +289,7 @@ export function Progress() {
                 Resume now
               </Button>
             )}
-            {!running && !isInterrupted && (
+            {!running && !isInterrupted && job.status !== "paused" && (
               <Link to="/compose" className="btn btn--primary">
                 <Icon name="send" size={17} />
                 New broadcast

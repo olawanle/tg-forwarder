@@ -73,6 +73,8 @@ export interface Job {
   messages: string[];
   source_message_ids: number[];
   scheduled_at: string | null;
+  /** Status "paused": when it resumes after Telegram's rate limit. */
+  resume_at?: string | null;
   delay_seconds: number;
   max_slowmode_wait: number;
   include_discord: boolean;

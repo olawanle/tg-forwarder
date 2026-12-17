@@ -96,6 +96,8 @@ def plan_profile(profile: ProfileRow, store: Storage, default_delay: float) -> P
         plan.reason = "No Telegram session. Reconnect it first."
     elif get_job_runner().is_worker_alive(profile.id) or store.get_active_job(profile.id, include_pending=False):
         plan.reason = "Already broadcasting."
+    elif store.get_paused_job(profile.id):
+        plan.reason = "Telegram has limited this account for now. Its paused broadcast resumes by itself."
     elif not texts and not ids:
         plan.reason = "Nothing to send yet. Write a message in Compose first."
     else:
