@@ -206,7 +206,7 @@ _JOB_COLUMNS_WITHOUT_PENDING = (
     "id, profile_id, created_at, updated_at, status, message, source_message_id, "
     "delay_seconds, max_slowmode_wait, include_discord, total, done, current_name, "
     "current_detail, error, '[]'::jsonb AS pending_json, summary_json, messages_json, "
-    "source_message_ids_json, scheduled_at"
+    "source_message_ids_json, scheduled_at, resume_at"
 )
 
 
@@ -293,6 +293,8 @@ class JobRow:
     messages: list[str]
     source_message_ids: list[int]
     scheduled_at: str | None
+    #: For a job Telegram rate-limited (status "paused"): when it picks up again.
+    resume_at: str | None = None
 
 
 @dataclass
@@ -474,6 +476,7 @@ class Storage:
                 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ;
                 CREATE INDEX IF NOT EXISTS idx_jobs_scheduled ON jobs(status, scheduled_at)
                     WHERE status = 'scheduled';
+                ALTER TABLE jobs ADD COLUMN IF NOT EXISTS resume_at TIMESTAMPTZ;
                 """
             )
             # Generic key-value store for admin-configurable settings (e.g.
@@ -1220,6 +1223,7 @@ class Storage:
             messages=_jsonval(row["messages_json"]) or [],
             source_message_ids=_jsonval(row["source_message_ids_json"]) or [],
             scheduled_at=str(row["scheduled_at"]) if row["scheduled_at"] else None,
+            resume_at=str(row["resume_at"]) if row.get("resume_at") else None,
         )
 
     def create_job(
@@ -1404,12 +1408,41 @@ class Storage:
             cur.execute(
                 """
                 SELECT * FROM jobs
-                WHERE status = 'scheduled' AND scheduled_at <= now()
+                WHERE (status = 'scheduled' AND scheduled_at <= now())
+                   OR (status = 'paused' AND resume_at <= now())
                 ORDER BY id ASC
                 """
             )
             rows = cur.fetchall()
         return [self._job_from_row(r) for r in rows]
+
+    def get_paused_job(self, profile_id: int) -> JobRow | None:
+        """The profile's broadcast that Telegram rate-limited and that is
+        waiting to resume, if any."""
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT {_job_columns(False)} FROM jobs
+                WHERE profile_id = %s AND status = 'paused'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (profile_id,),
+            )
+            row = cur.fetchone()
+        return self._job_from_row(row) if row else None
+
+    def cancel_paused_jobs(self, profile_id: int) -> int:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE jobs SET status = 'cancelled', current_detail = 'Cancelled by user',
+                    resume_at = NULL, updated_at = now()
+                WHERE profile_id = %s AND status = 'paused'
+                """,
+                (profile_id,),
+            )
+            return cur.rowcount
 
     def cancel_scheduled_job(self, job_id: int) -> bool:
         """Only cancels a job that hasn't started yet (still 'scheduled').
@@ -1441,6 +1474,7 @@ class Storage:
             "delay_seconds",
             "max_slowmode_wait",
             "include_discord",
+            "resume_at",
         }
         cols: list[str] = []
         vals: list[Any] = []

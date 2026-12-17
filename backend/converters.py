@@ -33,6 +33,7 @@ def job_out(j: JobRow, live: LiveFigures | None = None) -> schemas.JobOut:
         messages=j.messages,
         source_message_ids=j.source_message_ids,
         scheduled_at=j.scheduled_at,
+        resume_at=j.resume_at,
         delay_seconds=j.delay_seconds,
         max_slowmode_wait=j.max_slowmode_wait,
         include_discord=j.include_discord,

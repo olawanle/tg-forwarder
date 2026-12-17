@@ -134,8 +134,9 @@ def broadcast_start(
 
 
 @router.post("/broadcast/cancel")
-def broadcast_cancel(profile: ProfileRow = Depends(get_owned_profile)):
+def broadcast_cancel(profile: ProfileRow = Depends(get_owned_profile), store: Storage = Depends(get_store)):
     get_job_runner().request_cancel(profile.id)
+    store.cancel_paused_jobs(profile.id)  # one waiting out a Telegram limit
     return {"ok": True}
 
 

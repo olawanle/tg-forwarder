@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 from forwarder.config import get_settings
 from forwarder.discord_service import DiscordService
@@ -12,6 +13,14 @@ from forwarder.storage import Storage
 from forwarder.telegram_service import TelegramService
 
 log = logging.getLogger("forwarder.job_runner")
+
+
+def _human(seconds: int) -> str:
+    hours, rest = divmod(int(seconds), 3600)
+    minutes = rest // 60
+    if hours:
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    return f"{max(minutes, 1)}m"
 
 
 @dataclass
@@ -86,6 +95,12 @@ class JobRunner:
                 active = store.get_active_job(profile_id)
                 if active:
                     raise RuntimeError(f"Job #{active.id} is already {active.status}")
+                paused = store.get_paused_job(profile_id)
+                if paused:
+                    raise RuntimeError(
+                        "Telegram has limited sending from this account. Job "
+                        f"#{paused.id} resumes by itself when the limit ends; cancel it on Progress to start over."
+                    )
 
             job_id = store.create_job(
                 profile_id=profile_id,
@@ -197,8 +212,13 @@ class JobRunner:
         with self._lock:
             if self.is_worker_alive(profile_id):
                 return
+            job = store.get_job(job_id, include_pending=False)
+            resuming = job is not None and job.status == "paused"
             store.update_job(
-                job_id, status="queued", current_detail="Starting scheduled broadcast…"
+                job_id,
+                status="queued",
+                resume_at=None,
+                current_detail="Resuming after Telegram's limit…" if resuming else "Starting scheduled broadcast…",
             )
             stop = threading.Event()
             thread = threading.Thread(
@@ -326,7 +346,9 @@ class JobRunner:
             max_slow = int(job.max_slowmode_wait)
 
             if job.pending:
-                asyncio.run(self._send_pending(tg, store, job_id, profile_id, stop, delay, max_slow))
+                paused = asyncio.run(self._send_pending(tg, store, job_id, profile_id, stop, delay, max_slow))
+                if paused:
+                    return  # the scheduler resumes it when Telegram's wait is over
             if stop.is_set():
                 return
 
@@ -415,8 +437,11 @@ class JobRunner:
         stop: threading.Event,
         delay: float,
         max_slow: int,
-    ) -> None:
-        """One Telegram connection, reused for every target still pending in
+    ) -> bool:
+        """Returns True if Telegram rate-limited the account for longer than
+        the job's max wait, and the job was paused to resume later.
+
+        One Telegram connection, reused for every target still pending in
         this job — see TelegramService.connect_client's docstring for why
         reconnecting per target (the previous behavior here) was both slow
         and prone to 'wrong session ID' errors.
@@ -439,14 +464,14 @@ class JobRunner:
             while True:
                 if stop.is_set():
                     store.update_job(job_id, status="cancelled", current_detail="Cancelled by user")
-                    return
+                    return False
 
                 job = store.get_job(job_id)
                 if not job:
-                    return
+                    return False
                 pending = list(job.pending or [])
                 if not pending:
-                    return
+                    return False
 
                 # Rotation, keyed off the persisted done-count so it's
                 # correct across a resume too. Empty lists (jobs created
@@ -506,6 +531,10 @@ class JobRunner:
                 # server_side errors (Telegram's own DC having trouble) are
                 # excluded: a bigger delay doesn't fix a flaky DC, it only
                 # adds artificial slowdown on top of Telethon's own retries.
+                if result.status == "flood_wait":
+                    self._pause_for_flood_wait(store, job, result.wait_seconds or max_slow, delay)
+                    return True
+
                 if result.status in ("error", "skipped_slowmode") and not result.server_side:
                     throttle_backoff = min(max(throttle_backoff, 3.0) * 2, 60.0)
                 elif result.status == "ok":
@@ -545,10 +574,34 @@ class JobRunner:
                                 status="cancelled",
                                 current_detail="Cancelled by user",
                             )
-                            return
+                            return False
                         await asyncio.sleep(min(0.5, max(0.0, end - time.time())))
         finally:
             await client.disconnect()
+
+    #: Never resume sooner than this after Telegram's own wait runs out.
+    FLOOD_RESUME_MARGIN = 120
+
+    def _pause_for_flood_wait(self, store: Storage, job, wait: int, delay: float) -> None:
+        """Telegram told this account to stop sending for `wait` seconds --
+        account-wide, so carrying on just fails every remaining group (and
+        risks a longer limit). Keep the whole list, including the group that
+        was refused, and hand the job to the scheduler to pick up after the
+        wait. The pace that got it limited was too fast, so resume slower."""
+        resume = datetime.now(timezone.utc) + timedelta(seconds=wait + self.FLOOD_RESUME_MARGIN)
+        new_delay = min(max(delay * 2, 10.0), 60.0)
+        store.update_job(
+            job.id,
+            status="paused",
+            resume_at=resume.isoformat(),
+            delay_seconds=new_delay,
+            current_name="",
+            current_detail=(
+                f"Telegram limited sending from this account for {_human(wait)}. "
+                f"Resumes by itself at {resume:%H:%M} UTC, at a slower {new_delay:g}s delay."
+            ),
+        )
+        log.info("job %s paused for FloodWait %ss, delay %s -> %s", job.id, wait, delay, new_delay)
 
     def _record(
         self,

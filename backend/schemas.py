@@ -233,6 +233,7 @@ class JobOut(BaseModel):
     messages: list[str]
     source_message_ids: list[int]
     scheduled_at: str | None
+    resume_at: str | None = None
     delay_seconds: float
     max_slowmode_wait: int
     include_discord: bool

@@ -262,6 +262,7 @@ const JOB_STATUS: Record<string, { label: string; tone: Tone }> = {
   failed: { label: "Failed", tone: "bad" },
   interrupted: { label: "Paused", tone: "warn" },
   scheduled: { label: "Scheduled", tone: "info" },
+  paused: { label: "Limited by Telegram", tone: "warn" },
 };
 
 export function jobStatus(status: string): { label: string; tone: Tone } {
