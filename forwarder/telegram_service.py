@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
+from typing import Awaitable, Callable
 
 from telethon import TelegramClient, utils
 from telethon.errors import (
@@ -81,6 +82,16 @@ class TelegramTarget:
     access_hash: int | None = None
 
 
+#: Telegram's answers meaning the group itself won't take messages from this
+#: account, whatever the pace (CHAT_SEND_*_FORBIDDEN is matched separately).
+_GROUP_REFUSES_MESSAGES = {
+    "CHAT_RESTRICTED",
+    "CHAT_GUEST_SEND_FORBIDDEN",
+    "CHAT_ADMIN_REQUIRED",
+    "TOPIC_CLOSED",
+}
+
+
 @dataclass
 class SendResult:
     target_id: str
@@ -96,6 +107,16 @@ class SendResult:
     #: For status "flood_wait": how long Telegram says this account must
     #: wait before sending anything again.
     wait_seconds: int | None = None
+    #: True when Telegram pushed back on the pace (a FloodWait it made us sit
+    #: out, or a connection-level failure) -- the only results that should
+    #: make the broadcast slow down. A group's own setting refusing the
+    #: message says nothing about the pace.
+    throttled: bool = False
+    #: With defer_verify: still to check that the group didn't wipe the
+    #: message. Resolves True if it was kept. Lets the caller move on to the
+    #: next group instead of sitting out the check.
+    verify: Callable[[], Awaitable[bool]] | None = None
+    wiped_detail: str = ""
 
 
 @dataclass
@@ -391,6 +412,7 @@ class TelegramService:
         verify_seconds: float = 1.5,
         source_message_id: int | None = None,
         access_hash: int | None = None,
+        defer_verify: bool = False,
     ) -> SendResult:
         peer = int(target_id)
         entity = _known_input_peer(peer, access_hash)
@@ -450,16 +472,19 @@ class TelegramService:
                 return True
             return True
 
+        async def finish(msg, ok_detail: str, wiped_detail: str, throttled: bool = False) -> SendResult:
+            if defer_verify and not self._is_deleted_response(msg):
+                return SendResult(
+                    target_id, name, "ok", ok_detail, throttled=throttled,
+                    verify=lambda: verify_kept(msg), wiped_detail=wiped_detail,
+                )
+            if not await verify_kept(msg):
+                return SendResult(target_id, name, "auto_deleted", wiped_detail, throttled=throttled)
+            return SendResult(target_id, name, "ok", ok_detail, throttled=throttled)
+
         try:
             msg = await do_send()
-            if not await verify_kept(msg):
-                return SendResult(
-                    target_id,
-                    name,
-                    "auto_deleted",
-                    "message wiped by group shortly after send — blacklisted",
-                )
-            return SendResult(target_id, name, "ok", "sent")
+            return await finish(msg, "sent", "message wiped by group shortly after send — blacklisted")
         except SlowModeWaitError as exc:
             wait = int(exc.seconds) + 1
             if wait > max_slowmode_wait:
@@ -472,16 +497,7 @@ class TelegramService:
             await asyncio.sleep(wait)
             try:
                 msg = await do_send()
-                if not await verify_kept(msg):
-                    return SendResult(
-                        target_id,
-                        name,
-                        "auto_deleted",
-                        "wiped after slowmode wait — group blacklisted",
-                    )
-                return SendResult(
-                    target_id, name, "ok", f"sent after slowmode wait {wait}s"
-                )
+                return await finish(msg, f"sent after slowmode wait {wait}s", "wiped after slowmode wait — group blacklisted")
             except Exception as retry_exc:
                 return self._classify_send_error(target_id, name, retry_exc)
         except FloodWaitError as exc:
@@ -500,16 +516,11 @@ class TelegramService:
             await asyncio.sleep(wait)
             try:
                 msg = await do_send()
-                if not await verify_kept(msg):
-                    return SendResult(
-                        target_id,
-                        name,
-                        "auto_deleted",
-                        "wiped after FloodWait — group blacklisted",
-                    )
-                return SendResult(target_id, name, "ok", f"sent after FloodWait {wait}s")
+                return await finish(msg, f"sent after FloodWait {wait}s", "wiped after FloodWait — group blacklisted", throttled=True)
             except Exception as retry_exc:
-                return self._classify_send_error(target_id, name, retry_exc)
+                result = self._classify_send_error(target_id, name, retry_exc)
+                result.throttled = result.throttled or result.status == "error"
+                return result
         except Exception as exc:
             return self._classify_send_error(target_id, name, exc)
 
@@ -546,7 +557,14 @@ class TelegramService:
             return SendResult(target_id, name, "skipped_banned", "account banned in this group")
         if isinstance(exc, ChannelPrivateError):
             return SendResult(target_id, name, "skipped_private", "channel/group is private or left")
-        return SendResult(target_id, name, "error", text[:300])
+        code = str(getattr(exc, "message", "") or "")
+        if code in _GROUP_REFUSES_MESSAGES or (code.startswith("CHAT_SEND_") and code.endswith("_FORBIDDEN")):
+            # The group's own settings refuse this account's messages (text
+            # turned off, members muted, topic closed…). Same as no permission:
+            # skip-listed so later broadcasts don't spend time on it again.
+            return SendResult(target_id, name, "skipped_forbidden", f"group doesn't accept these messages ({code})")
+        connection = isinstance(exc, (ConnectionError, OSError, asyncio.TimeoutError)) or "session" in text.lower()
+        return SendResult(target_id, name, "error", text[:300], throttled=connection)
 
     async def broadcast_all_groups(
         self,
@@ -698,6 +716,7 @@ class TelegramService:
         verify_seconds: float = 1.5,
         source_message_id: int | None = None,
         access_hash: int | None = None,
+        defer_verify: bool = False,
     ) -> SendResult:
         """Send to one group over an already-connected client from
         connect_client() -- the bulk-broadcast counterpart to send_to_group."""
@@ -712,6 +731,7 @@ class TelegramService:
             verify_seconds=verify_seconds,
             source_message_id=source_message_id,
             access_hash=access_hash,
+            defer_verify=defer_verify,
         )
 
     async def leave_groups(

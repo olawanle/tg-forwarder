@@ -460,43 +460,41 @@ class JobRunner:
         clean again."""
         client = await tg.connect_client()
         throttle_backoff = 0.0
-        try:
-            while True:
-                if stop.is_set():
-                    store.update_job(job_id, status="cancelled", current_detail="Cancelled by user")
-                    return False
+        job = store.get_job(job_id)
+        if not job:
+            await client.disconnect()
+            return False
+        # Kept here rather than re-read every group: nothing else writes this
+        # job's progress while this loop owns it, and each re-read pulled the
+        # whole pending list (hundreds of KB on a big account).
+        pending = list(job.pending or [])
+        done = job.done
+        checks: set[asyncio.Task] = set()
 
-                job = store.get_job(job_id)
-                if not job:
-                    return False
-                pending = list(job.pending or [])
-                if not pending:
-                    return False
+        def cancelled() -> bool:
+            store.update_job(job_id, status="cancelled", current_detail="Cancelled by user")
+            return False
+
+        try:
+            while pending:
+                if stop.is_set():
+                    return cancelled()
 
                 # Rotation, keyed off the persisted done-count so it's
                 # correct across a resume too. Empty lists (jobs created
                 # before this feature, or single-message jobs) fall back to
                 # the original single message/source_message_id untouched.
                 if job.messages:
-                    message = job.messages[job.done % len(job.messages)]
+                    message = job.messages[done % len(job.messages)]
                 else:
                     message = job.message
                 if job.source_message_ids:
-                    source_message_id = job.source_message_ids[job.done % len(job.source_message_ids)]
+                    source_message_id = job.source_message_ids[done % len(job.source_message_ids)]
                 else:
                     source_message_id = job.source_message_id
 
                 target = pending[0]
-                remaining = pending[1:]
                 name = target.get("name") or target.get("id")
-                store.update_job(
-                    job_id,
-                    current_name=str(name),
-                    current_detail=(
-                        f"Sending ({job.done + 1}/{job.total or (len(pending) + job.done)})…"
-                    ),
-                )
-
                 try:
                     result = await tg.send_one_over(
                         client,
@@ -507,77 +505,76 @@ class JobRunner:
                         verify_seconds=1.5,
                         source_message_id=source_message_id,
                         access_hash=target.get("h"),
+                        defer_verify=True,
                     )
                 except Exception as exc:
                     from forwarder.telegram_service import SendResult
 
-                    result = SendResult(
-                        str(target["id"]),
-                        str(name),
-                        "error",
-                        str(exc)[:300],
-                    )
+                    result = SendResult(str(target["id"]), str(name), "error", str(exc)[:300], throttled=True)
 
-                # Telegram pushing back (FloodWait/slowmode, or a raw
-                # connection-level error like the 'wrong session ID'
-                # collision -- both land here since neither matches a known
-                # skip reason) means the account is being sent to faster
-                # than Telegram is currently tolerating, independent of
-                # what delay_seconds says. Escalate past the configured
-                # pace so it doesn't keep tripping the same penalty on
-                # every following target; decay back down once sends are
-                # clean again.
-                #
-                # server_side errors (Telegram's own DC having trouble) are
-                # excluded: a bigger delay doesn't fix a flaky DC, it only
-                # adds artificial slowdown on top of Telethon's own retries.
                 if result.status == "flood_wait":
+                    # The refused group is still first in the saved list.
                     self._pause_for_flood_wait(store, job, result.wait_seconds or max_slow, delay)
                     return True
 
-                if result.status in ("error", "skipped_slowmode") and not result.server_side:
+                # Slow down only when Telegram pushed back on the pace (a
+                # FloodWait sat out, a dropped connection), past whatever
+                # delay_seconds says, and decay once sends are clean again.
+                # A group refusing the message by its own settings, a
+                # slowmode in one group, or Telegram's DC having trouble say
+                # nothing about the pace: slowing down for those is what used
+                # to stretch broadcasts with many locked groups to 30-60s a
+                # group.
+                if result.throttled and not result.server_side:
                     throttle_backoff = min(max(throttle_backoff, 3.0) * 2, 60.0)
                 elif result.status == "ok":
                     throttle_backoff = max(0.0, throttle_backoff / 2)
 
-                self._record(
-                    store,
-                    job_id,
-                    profile_id,
-                    "telegram",
-                    result.target_id,
-                    result.target_name,
-                    result.status,
-                    result.detail,
-                )
-                # `job` is still the copy fetched at the top of this same
-                # iteration (line 438) -- nothing else writes job.done/total
-                # for this job while this loop owns it, so re-fetching here
-                # was a second pool checkout for data already in hand.
-                done = job.done + 1
-                total = job.total if job.total else done + len(remaining)
+                if result.verify is not None:
+                    # Whether the group wiped the message is checked while the
+                    # next group is already being sent.
+                    task = asyncio.create_task(self._record_after_check(store, job_id, profile_id, result))
+                    checks.add(task)
+                    task.add_done_callback(checks.discard)
+                else:
+                    self._record(
+                        store, job_id, profile_id, "telegram",
+                        result.target_id, result.target_name, result.status, result.detail,
+                    )
+
+                pending = pending[1:]
+                done += 1
+                total = job.total if job.total else done + len(pending)
+                upcoming = (pending[0].get("name") or pending[0].get("id")) if pending else ""
                 store.update_job(
                     job_id,
                     done=done,
                     total=total,
-                    pending=remaining,
+                    pending=pending,
+                    current_name=str(upcoming),
                     current_detail=f"{result.status}: {result.detail}"[:240],
                 )
 
                 effective_delay = max(delay, throttle_backoff)
-                if remaining and effective_delay > 0 and not stop.is_set():
+                if pending and effective_delay > 0:
                     end = time.time() + effective_delay
                     while time.time() < end:
                         if stop.is_set():
-                            store.update_job(
-                                job_id,
-                                status="cancelled",
-                                current_detail="Cancelled by user",
-                            )
-                            return False
+                            return cancelled()
                         await asyncio.sleep(min(0.5, max(0.0, end - time.time())))
+            return False
         finally:
+            if checks:
+                await asyncio.gather(*checks, return_exceptions=True)
             await client.disconnect()
+
+    async def _record_after_check(self, store: Storage, job_id: int, profile_id: int, result) -> None:
+        try:
+            kept = await result.verify()
+        except Exception:
+            kept = True  # couldn't look: count it as sent, as before
+        status, detail = ("ok", result.detail) if kept else ("auto_deleted", result.wiped_detail)
+        self._record(store, job_id, profile_id, "telegram", result.target_id, result.target_name, status, detail)
 
     #: Never resume sooner than this after Telegram's own wait runs out.
     FLOOD_RESUME_MARGIN = 120
