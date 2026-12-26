@@ -217,7 +217,6 @@ class JobRunner:
             store.update_job(
                 job_id,
                 status="queued",
-                resume_at=None,
                 current_detail="Resuming after Telegram's limit…" if resuming else "Starting scheduled broadcast…",
             )
             stop = threading.Event()
@@ -470,6 +469,11 @@ class JobRunner:
         pending = list(job.pending or [])
         done = job.done
         checks: set[asyncio.Task] = set()
+        if job.resume_at:
+            # Coming back from a FloodWait pause: ease in rather than hit
+            # Telegram at full speed the moment its limit ends.
+            throttle_backoff = self.RESUME_WARMUP * 2  # halved by the first clean send
+            store.update_job(job_id, resume_at=None)
 
         def cancelled() -> bool:
             store.update_job(job_id, status="cancelled", current_detail="Cancelled by user")
@@ -576,6 +580,10 @@ class JobRunner:
         status, detail = ("ok", result.detail) if kept else ("auto_deleted", result.wiped_detail)
         self._record(store, job_id, profile_id, "telegram", result.target_id, result.target_name, status, detail)
 
+    #: Gap before the first group after a FloodWait pause; it halves with
+    #: every clean send, so the user's own delay is back within a few groups.
+    RESUME_WARMUP = 10.0
+
     #: Never resume sooner than this after Telegram's own wait runs out.
     FLOOD_RESUME_MARGIN = 120
 
@@ -584,21 +592,25 @@ class JobRunner:
         account-wide, so carrying on just fails every remaining group (and
         risks a longer limit). Keep the whole list, including the group that
         was refused, and hand the job to the scheduler to pick up after the
-        wait. The pace that got it limited was too fast, so resume slower."""
+        wait.
+
+        The job's own delay is left as the user set it: raising it here used
+        to stick, since "Broadcast all" reuses each profile's last delay, so
+        one limit made every later broadcast crawl at 10-60s a group. The
+        resume eases in instead (see RESUME_WARMUP) and then runs at the
+        user's pace, slowing down again only if Telegram pushes back."""
         resume = datetime.now(timezone.utc) + timedelta(seconds=wait + self.FLOOD_RESUME_MARGIN)
-        new_delay = min(max(delay * 2, 10.0), 60.0)
         store.update_job(
             job.id,
             status="paused",
             resume_at=resume.isoformat(),
-            delay_seconds=new_delay,
             current_name="",
             current_detail=(
                 f"Telegram limited sending from this account for {_human(wait)}. "
-                f"Resumes by itself at {resume:%H:%M} UTC, at a slower {new_delay:g}s delay."
+                f"Resumes by itself at {resume:%H:%M} UTC."
             ),
         )
-        log.info("job %s paused for FloodWait %ss, delay %s -> %s", job.id, wait, delay, new_delay)
+        log.info("job %s paused for FloodWait %ss", job.id, wait)
 
     def _record(
         self,

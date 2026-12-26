@@ -163,8 +163,8 @@ function PausedCard({ job, left }: { job: Job; left: number }) {
       {wait != null ? <BigDuration seconds={wait} /> : <div className="eta-time">—</div>}
       <div className="eta-note">
         Telegram has told this account to stop sending for a while, so every group would fail until then. The broadcast is paused
-        with {left} group{left === 1 ? "" : "s"} still to go and picks itself up automatically, at a slower {job.delay_seconds}s delay.
-        Sending with a very short delay is what triggers these limits.
+        with {left} group{left === 1 ? "" : "s"} still to go and picks itself up automatically. It eases in for the first few groups,
+        then carries on at your {job.delay_seconds}s delay.
       </div>
       <div className="eta-cells">
         <div className="eta-cell">
@@ -176,7 +176,7 @@ function PausedCard({ job, left }: { job: Job; left: number }) {
           <b>{left}</b>
         </div>
         <div className="eta-cell">
-          <span className="eyebrow">New delay</span>
+          <span className="eyebrow">Delay</span>
           <b>{job.delay_seconds}s</b>
         </div>
       </div>
