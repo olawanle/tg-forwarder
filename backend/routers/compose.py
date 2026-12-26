@@ -22,12 +22,19 @@ def broadcast_all_plan(user: UserRow = Depends(get_current_user), store: Storage
 
 
 @account_router.post("/start")
-def broadcast_all_start(user: UserRow = Depends(get_current_user), store: Storage = Depends(get_store)):
-    """Start every ready profile with its own previous settings. Profiles
-    that can't start are reported, not treated as a failure of the rest."""
+def broadcast_all_start(
+    body: schemas.BroadcastAllStartRequest | None = None,
+    user: UserRow = Depends(get_current_user),
+    store: Storage = Depends(get_store),
+):
+    """Start every ready profile with its own previous settings, or with one
+    delay for all of them if the request gives one. Profiles that can't
+    start are reported, not treated as a failure of the rest."""
     profiles = {p.id: p for p in store.list_profiles_for_user(user.id)}
     out = []
     for plan in plan_account(user, store):
+        if body is not None and body.delay_seconds is not None:
+            plan.delay_seconds = body.delay_seconds
         entry = plan.public()
         if plan.ready:
             try:

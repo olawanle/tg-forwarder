@@ -120,6 +120,11 @@ class PhoneDeliveryResponse(BaseModel):
     delivery: CodeDeliveryOut
 
 
+class BroadcastAllStartRequest(BaseModel):
+    #: One delay for every profile instead of each one's last delay.
+    delay_seconds: float | None = Field(default=None, ge=0, le=600)
+
+
 class QrStartRequest(BaseModel):
     label: str
     profile_id: int | None = None

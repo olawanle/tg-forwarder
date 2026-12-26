@@ -5,12 +5,12 @@ import { api, ApiError } from "../api/client";
 import type { ProfilePlan } from "../api/types";
 import { useProfiles } from "../profile/ProfileContext";
 import { fmtDuration } from "../lib/time";
-import { Alert, Avatar, Button, Pill, Sheet, SkeletonRows } from "./ui";
+import { Alert, Avatar, Button, Pill, Sheet, SkeletonRows, Slider, Switch } from "./ui";
 
-function settingsLine(p: ProfilePlan): string {
+function settingsLine(p: ProfilePlan, delay: number | null): string {
   const parts = [
     p.mode === "saved" ? `${p.variants} Saved Message${p.variants === 1 ? "" : "s"}` : p.variants > 1 ? `${p.variants} variants` : "1 message",
-    `${p.delay_seconds}s delay`,
+    `${delay ?? p.delay_seconds}s delay`,
     `slowmode up to ${fmtDuration(p.max_slowmode_wait)}`,
   ];
   if (p.include_discord) parts.push("+ Discord");
@@ -22,6 +22,9 @@ function BroadcastAllSheet({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
   const { setActiveProfileId } = useProfiles();
   const [error, setError] = useState("");
+  const [sameDelay, setSameDelay] = useState(false);
+  const [delay, setDelay] = useState(0);
+  const override = sameDelay ? delay : null;
 
   const plan = useQuery({
     queryKey: ["broadcast-all-plan"],
@@ -30,7 +33,7 @@ function BroadcastAllSheet({ onClose }: { onClose: () => void }) {
   });
 
   const start = useMutation({
-    mutationFn: () => api.post<ProfilePlan[]>("/broadcast/all/start"),
+    mutationFn: () => api.post<ProfilePlan[]>("/broadcast/all/start", override === null ? {} : { delay_seconds: override }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["active-job"] });
       qc.invalidateQueries({ queryKey: ["latest-job"] });
@@ -75,7 +78,7 @@ function BroadcastAllSheet({ onClose }: { onClose: () => void }) {
                     <div className="row-title">{p.label}</div>
                     {ok ? (
                       <>
-                        <div className="row-sub">{settingsLine(p)}</div>
+                        <div className="row-sub">{settingsLine(p, start.data ? null : override)}</div>
                         {p.preview && (
                           <div className="row-sub" style={{ color: "var(--text-2)" }}>
                             “{p.preview}”
@@ -108,6 +111,18 @@ function BroadcastAllSheet({ onClose }: { onClose: () => void }) {
         </div>
       )}
 
+      {plan.data && !start.data && ready > 0 && (
+        <div className="stack stack--sm">
+          <div className="spread">
+            <div>
+              <div style={{ fontWeight: 600 }}>Same delay for every profile</div>
+              <div className="hint">Off: each profile keeps the delay from its last broadcast.</div>
+            </div>
+            <Switch on={sameDelay} onChange={setSameDelay} label="Same delay for every profile" />
+          </div>
+          {sameDelay && <Slider label="Delay between sends" value={delay} min={0} max={60} step={1} format={(v) => `${v}s`} onChange={setDelay} />}
+        </div>
+      )}
       {plan.data && !start.data && plan.data.some((p) => p.ready && !p.from_last_broadcast) && (
         <div className="hint">“Defaults” means the profile has never broadcast, so it uses your default delay, a 5 minute slowmode limit and no Discord.</div>
       )}

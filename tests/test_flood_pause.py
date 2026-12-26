@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+import time
+from unittest import mock
 import unittest
 import uuid
 from datetime import datetime, timezone
@@ -37,12 +39,14 @@ class _Tg:
     def __init__(self, flood_at: int) -> None:
         self.flood_at = flood_at
         self.calls: list[str] = []
+        self.times: list[float] = []
 
     async def connect_client(self):
         return _Client()
 
     async def send_one_over(self, client, target_id, name, message, max_slowmode_wait, **kw):
         self.calls.append(target_id)
+        self.times.append(time.monotonic())
         if len(self.calls) == self.flood_at:
             return SendResult(target_id, name, "flood_wait", "limited", wait_seconds=40000)
         return SendResult(target_id, name, "ok", "sent")
@@ -70,7 +74,7 @@ class FloodPauseTest(unittest.TestCase):
         self.assertEqual([t["id"] for t in job.pending], ["3", "4", "5", "6"])
         self.assertEqual(job.done, 2)
         self.assertEqual([r.status for r in self.store.list_job_results(self.job)], ["ok", "ok"])
-        self.assertEqual(job.delay_seconds, 10.0)  # 0s was what got it limited
+        self.assertEqual(job.delay_seconds, 0.0)  # the user's own delay is kept, not raised for good
         resume = datetime.fromisoformat(job.resume_at)
         wait = (resume - datetime.now(timezone.utc)).total_seconds()
         self.assertTrue(40000 < wait < 40000 + JobRunner.FLOOD_RESUME_MARGIN + 5, wait)
@@ -79,10 +83,15 @@ class FloodPauseTest(unittest.TestCase):
         self.assertNotIn(self.job, [j.id for j in self.store.list_due_scheduled_jobs()])
         self.store.update_job(self.job, resume_at="2000-01-01T00:00:00+00:00")
         self.assertIn(self.job, [j.id for j in self.store.list_due_scheduled_jobs()])
-        self.store.update_job(self.job, status="running", resume_at=None)
-        self.assertFalse(self.run_pending(_Tg(flood_at=99)))
+        self.store.update_job(self.job, status="running")
+        tg = _Tg(flood_at=99)
+        with mock.patch.object(JobRunner, "RESUME_WARMUP", 0.4):
+            self.assertFalse(self.run_pending(tg))
         job = self.store.get_job(self.job)
-        self.assertEqual((job.done, job.pending), (6, []))
+        self.assertEqual((job.done, job.pending, job.resume_at), (6, [], None))
+        gaps = [b - a for a, b in zip(tg.times, tg.times[1:])]
+        self.assertGreaterEqual(gaps[0], 0.35)  # eases in after the pause…
+        self.assertLess(gaps[-1], 0.2)  # …and is back at the user's 0s delay
 
     def test_paused_job_blocks_a_new_broadcast_and_can_be_cancelled(self) -> None:
         self.run_pending(_Tg(flood_at=1))
