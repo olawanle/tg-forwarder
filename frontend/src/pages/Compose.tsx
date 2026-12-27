@@ -11,7 +11,7 @@ import { fmtDateTime, fmtDuration, parseServerTime } from "../lib/time";
 type Mode = "text" | "saved";
 const MAX_VARIANTS = 5;
 /** What a group costs on top of the delay when no earlier run says otherwise. */
-const DEFAULT_OVERHEAD_SECONDS = 2;
+const DEFAULT_OVERHEAD_SECONDS = 1;
 
 function toLocalInputValue(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -331,6 +331,7 @@ export function Compose() {
             <div className="stack">
               <Slider label="Delay between sends" value={delay} min={0} max={60} step={1} format={(v) => `${v}s`} onChange={setDelay} />
               <Slider label="Longest slowmode wait" value={maxSlow} min={30} max={1800} step={30} format={(v) => fmtDuration(v)} onChange={setMaxSlow} />
+              <div className="hint">Groups in slowmode are set aside while the rest are sent, then tried again once their wait is over. Groups that would make you wait longer than this are skipped for this run.</div>
               <hr className="divider" />
               <div className="setting">
                 <div>

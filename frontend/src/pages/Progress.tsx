@@ -61,7 +61,7 @@ function EtaCard({ job, eta, elapsed }: { job: Job; eta: LiveEta | null; elapsed
         </div>
         <div className="eta-note">
           {eta.holding
-            ? "This group is taking longer than usual, most likely a slowmode or flood wait. The clock picks up again once it is through."
+            ? "This step is taking longer than usual, most likely a group's slowmode or a Telegram flood wait. The clock picks up again once it is through."
             : eta.measured
               ? "Measured from how long this broadcast's groups are really taking, and updated after every one."
               : "Based on your delay setting for now. It sharpens after the first few groups."}

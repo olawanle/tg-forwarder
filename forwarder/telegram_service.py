@@ -92,6 +92,11 @@ _GROUP_REFUSES_MESSAGES = {
 }
 
 
+class SessionExpired(RuntimeError):
+    """Telegram no longer accepts this profile's login (logged out from
+    another device, or the account's sessions were reset)."""
+
+
 @dataclass
 class SendResult:
     target_id: str
@@ -311,7 +316,7 @@ class TelegramService:
         try:
             await asyncio.wait_for(client.connect(), timeout=30)
             if not await asyncio.wait_for(client.is_user_authorized(), timeout=30):
-                raise RuntimeError("Telegram session is not authorized")
+                raise SessionExpired("Telegram session is not authorized")
             # A stalled connection here previously hung forever with no
             # timeout at all -- the job would sit at "Loading Telegram
             # groups..." indefinitely with a technically-alive worker thread,
@@ -413,6 +418,7 @@ class TelegramService:
         source_message_id: int | None = None,
         access_hash: int | None = None,
         defer_verify: bool = False,
+        defer_slowmode: bool = False,
     ) -> SendResult:
         peer = int(target_id)
         entity = _known_input_peer(peer, access_hash)
@@ -493,6 +499,12 @@ class TelegramService:
                     name,
                     "skipped_slowmode",
                     f"slowmode {wait}s exceeds max wait {max_slowmode_wait}s — try next run",
+                )
+            if defer_slowmode:
+                # One group's slowmode says nothing about the others: let the
+                # caller send to them meanwhile and come back to this one.
+                return SendResult(
+                    target_id, name, "slowmode_wait", f"slowmode {wait}s — coming back to it", wait_seconds=wait
                 )
             await asyncio.sleep(wait)
             try:
@@ -703,7 +715,7 @@ class TelegramService:
         await asyncio.wait_for(client.connect(), timeout=30)
         if not await asyncio.wait_for(client.is_user_authorized(), timeout=30):
             await client.disconnect()
-            raise RuntimeError("Telegram session is not authorized")
+            raise SessionExpired("Telegram session is not authorized")
         return client
 
     async def send_one_over(
@@ -717,6 +729,7 @@ class TelegramService:
         source_message_id: int | None = None,
         access_hash: int | None = None,
         defer_verify: bool = False,
+        defer_slowmode: bool = False,
     ) -> SendResult:
         """Send to one group over an already-connected client from
         connect_client() -- the bulk-broadcast counterpart to send_to_group."""
@@ -732,6 +745,7 @@ class TelegramService:
             source_message_id=source_message_id,
             access_hash=access_hash,
             defer_verify=defer_verify,
+            defer_slowmode=defer_slowmode,
         )
 
     async def leave_groups(

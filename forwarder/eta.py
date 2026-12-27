@@ -15,9 +15,9 @@ from statistics import median
 from typing import Sequence
 
 # What one group costs on top of the configured delay when nothing goes
-# wrong: the send, the 1.5 s wait before checking the post survived, and the
-# check. Only matters until the job has timings of its own.
-SEND_OVERHEAD_SECONDS = 2.0
+# wrong: the send itself (the check that the post survived runs alongside
+# the next send). Only matters until the job has timings of its own.
+SEND_OVERHEAD_SECONDS = 1.0
 # The pace is the average over this many of the job's latest groups: long
 # enough that one slowmode wait doesn't swing it, short enough to follow a
 # job that Telegram has started throttling.

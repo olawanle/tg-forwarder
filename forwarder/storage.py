@@ -206,7 +206,7 @@ _JOB_COLUMNS_WITHOUT_PENDING = (
     "id, profile_id, created_at, updated_at, status, message, source_message_id, "
     "delay_seconds, max_slowmode_wait, include_discord, total, done, current_name, "
     "current_detail, error, '[]'::jsonb AS pending_json, summary_json, messages_json, "
-    "source_message_ids_json, scheduled_at, resume_at"
+    "source_message_ids_json, scheduled_at, resume_at, paused_seconds"
 )
 
 
@@ -295,6 +295,8 @@ class JobRow:
     scheduled_at: str | None
     #: For a job Telegram rate-limited (status "paused"): when it picks up again.
     resume_at: str | None = None
+    #: Time spent paused for Telegram's limits; not part of the sending time.
+    paused_seconds: float = 0.0
 
 
 @dataclass
@@ -477,6 +479,7 @@ class Storage:
                 CREATE INDEX IF NOT EXISTS idx_jobs_scheduled ON jobs(status, scheduled_at)
                     WHERE status = 'scheduled';
                 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS resume_at TIMESTAMPTZ;
+                ALTER TABLE jobs ADD COLUMN IF NOT EXISTS paused_seconds DOUBLE PRECISION NOT NULL DEFAULT 0;
                 """
             )
             # Generic key-value store for admin-configurable settings (e.g.
@@ -1224,6 +1227,7 @@ class Storage:
             source_message_ids=_jsonval(row["source_message_ids_json"]) or [],
             scheduled_at=str(row["scheduled_at"]) if row["scheduled_at"] else None,
             resume_at=str(row["resume_at"]) if row.get("resume_at") else None,
+            paused_seconds=float(row.get("paused_seconds") or 0.0),
         )
 
     def create_job(
@@ -1475,6 +1479,7 @@ class Storage:
             "max_slowmode_wait",
             "include_discord",
             "resume_at",
+            "paused_seconds",
         }
         cols: list[str] = []
         vals: list[Any] = []
@@ -1561,7 +1566,7 @@ class Storage:
                 """
                 SELECT created_at FROM job_results
                 WHERE job_id = %s AND platform = 'telegram'
-                ORDER BY id DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT %s
                 """,
                 (job_id, limit),

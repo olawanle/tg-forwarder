@@ -10,12 +10,24 @@ from datetime import datetime, timedelta, timezone
 from forwarder.config import get_settings
 from forwarder.discord_service import DiscordService
 from forwarder.storage import Storage
-from forwarder.telegram_service import TelegramService
+from forwarder.telegram_service import SessionExpired, TelegramService
 
 log = logging.getLogger("forwarder.job_runner")
 
 
-def _human(seconds: int) -> str:
+def _parse_ts(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _human(seconds: float) -> str:
+    if seconds < 60:
+        return f"{max(int(seconds), 1)}s"
     hours, rest = divmod(int(seconds), 3600)
     minutes = rest // 60
     if hours:
@@ -214,10 +226,18 @@ class JobRunner:
                 return
             job = store.get_job(job_id, include_pending=False)
             resuming = job is not None and job.status == "paused"
+            extra = {}
+            if resuming:
+                # The job was last touched when it paused.
+                paused_since = _parse_ts(job.updated_at)
+                if paused_since:
+                    gap = (datetime.now(timezone.utc) - paused_since).total_seconds()
+                    extra["paused_seconds"] = float(job.paused_seconds or 0) + max(gap, 0.0)
             store.update_job(
                 job_id,
                 status="queued",
                 current_detail="Resuming after Telegram's limit…" if resuming else "Starting scheduled broadcast…",
+                **extra,
             )
             stop = threading.Event()
             thread = threading.Thread(
@@ -413,6 +433,20 @@ class JobRunner:
                 pending=[],
                 summary=summary,
             )
+        except SessionExpired:
+            # Telegram ended this login, so every broadcast on it would fail
+            # the same way. Drop it: the profile then shows "No session" and
+            # asks to be reconnected instead of letting broadcasts be started.
+            log.warning("Job %s (profile %s): Telegram session ended, clearing it", job_id, profile_id)
+            try:
+                store.update_profile_session(profile_id, "")
+            except Exception:
+                log.exception("could not clear session of profile %s", profile_id)
+            msg = (
+                "Telegram has logged this profile out (it was ended from another device or expired). "
+                "Reconnect it in Profiles, then start the broadcast again."
+            )
+            store.update_job(job_id, status="failed", error=msg, current_detail=msg[:240])
         except Exception as exc:
             log.exception("Job %s (profile %s) failed", job_id, profile_id)
             store.update_job(
@@ -469,6 +503,14 @@ class JobRunner:
         pending = list(job.pending or [])
         done = job.done
         checks: set[asyncio.Task] = set()
+        # Groups in slowmode, set aside until Telegram lets us post there
+        # again: (monotonic time they are ready, target). Sending to the rest
+        # meanwhile is what keeps one slowmode group from stalling everything.
+        deferred: list[tuple[float, dict]] = []
+
+        def saved_list() -> list[dict]:
+            # What a resume (after a restart or a pause) still has to do.
+            return pending + [t for _, t in sorted(deferred, key=lambda d: d[0])]
         if job.resume_at:
             # Coming back from a FloodWait pause: ease in rather than hit
             # Telegram at full speed the moment its limit ends.
@@ -480,9 +522,28 @@ class JobRunner:
             return False
 
         try:
-            while pending:
+            while pending or deferred:
                 if stop.is_set():
                     return cancelled()
+
+                deferred.sort(key=lambda d: d[0])
+                retry = bool(deferred) and (not pending or deferred[0][0] <= time.monotonic())
+                if retry:
+                    ready_at, target = deferred[0]
+                    if ready_at > time.monotonic():
+                        tname = target.get("name") or target.get("id")
+                        store.update_job(
+                            job_id,
+                            current_name=str(tname),
+                            current_detail=f"Waiting {_human(ready_at - time.monotonic())} for this group's slowmode",
+                        )
+                        while time.monotonic() < ready_at:
+                            if stop.is_set():
+                                return cancelled()
+                            await asyncio.sleep(min(0.5, max(0.0, ready_at - time.monotonic())))
+                    deferred.pop(0)
+                else:
+                    target = pending.pop(0)
 
                 # Rotation, keyed off the persisted done-count so it's
                 # correct across a resume too. Empty lists (jobs created
@@ -497,7 +558,6 @@ class JobRunner:
                 else:
                     source_message_id = job.source_message_id
 
-                target = pending[0]
                 name = target.get("name") or target.get("id")
                 try:
                     result = await tg.send_one_over(
@@ -510,6 +570,8 @@ class JobRunner:
                         source_message_id=source_message_id,
                         access_hash=target.get("h"),
                         defer_verify=True,
+                        # A group already waited for gets its wait sat out.
+                        defer_slowmode=not retry,
                     )
                 except Exception as exc:
                     from forwarder.telegram_service import SendResult
@@ -517,9 +579,20 @@ class JobRunner:
                     result = SendResult(str(target["id"]), str(name), "error", str(exc)[:300], throttled=True)
 
                 if result.status == "flood_wait":
-                    # The refused group is still first in the saved list.
+                    # Put the refused group back first, then save the list.
+                    pending.insert(0, target)
+                    store.update_job(job_id, pending=saved_list())
                     self._pause_for_flood_wait(store, job, result.wait_seconds or max_slow, delay)
                     return True
+
+                if result.status == "slowmode_wait":
+                    deferred.append((time.monotonic() + (result.wait_seconds or 1), target))
+                    store.update_job(
+                        job_id,
+                        pending=saved_list(),
+                        current_detail=f"{name}: {result.detail}"[:240],
+                    )
+                    continue  # nothing was sent, so no delay before the next one
 
                 # Slow down only when Telegram pushed back on the pace (a
                 # FloodWait sat out, a dropped connection), past whatever
@@ -546,21 +619,21 @@ class JobRunner:
                         result.target_id, result.target_name, result.status, result.detail,
                     )
 
-                pending = pending[1:]
                 done += 1
-                total = job.total if job.total else done + len(pending)
-                upcoming = (pending[0].get("name") or pending[0].get("id")) if pending else ""
+                remaining = saved_list()
+                total = job.total if job.total else done + len(remaining)
+                upcoming = (remaining[0].get("name") or remaining[0].get("id")) if remaining else ""
                 store.update_job(
                     job_id,
                     done=done,
                     total=total,
-                    pending=pending,
+                    pending=remaining,
                     current_name=str(upcoming),
                     current_detail=f"{result.status}: {result.detail}"[:240],
                 )
 
                 effective_delay = max(delay, throttle_backoff)
-                if pending and effective_delay > 0:
+                if (pending or deferred) and effective_delay > 0:
                     end = time.time() + effective_delay
                     while time.time() < end:
                         if stop.is_set():
