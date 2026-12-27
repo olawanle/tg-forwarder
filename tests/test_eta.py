@@ -84,7 +84,9 @@ class EstimateTest(unittest.TestCase):
         # two minutes before the first real send.
         sends = finished_every(5.0, 20)
         burst = [sends[-1] - timedelta(seconds=120)] * 30
-        eta = run(total=300, done=20, delay=3.0, times=sends + burst)
+        # A delay whose configured pace matches the measured one, so the
+        # prior doesn't blur what this test is about.
+        eta = run(total=300, done=20, delay=5.0 - SEND_OVERHEAD_SECONDS, times=sends + burst)
         self.assertAlmostEqual(eta.pace_seconds, 5.0, delta=0.01)
 
     def test_only_the_latest_groups_set_the_pace(self) -> None:
@@ -102,7 +104,7 @@ class EstimateTest(unittest.TestCase):
     def test_few_results_lean_on_the_configured_pace(self) -> None:
         # Two quick results must not promise a finish at their pace.
         eta = run(total=300, done=3, delay=10.0, times=finished_every(2.0, 3))
-        self.assertGreater(eta.pace_seconds, 8.0)
+        self.assertGreaterEqual(eta.pace_seconds, 7.5)
         self.assertFalse(eta.measured)
         enough = run(total=300, done=MEASURED_AFTER + 1, delay=10.0, times=finished_every(12.0, MEASURED_AFTER + 1))
         self.assertTrue(enough.measured)

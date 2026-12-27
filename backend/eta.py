@@ -77,7 +77,10 @@ def elapsed_seconds(job: JobRow, now: datetime | None = None) -> float | None:
         end = parse_time(job.updated_at)
     if not end:
         return None
-    return max((end - start).total_seconds(), 0.0)
+    if job.status == "paused":
+        # Frozen at the moment it paused; the pause itself isn't sending time.
+        end = parse_time(job.updated_at) or end
+    return max((end - start).total_seconds() - float(job.paused_seconds or 0.0), 0.0)
 
 
 def live_figures(job: JobRow, store: Storage) -> LiveFigures | None:
